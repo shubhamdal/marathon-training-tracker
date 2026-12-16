@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+.venv/
+.vercel/
+data/
+storage/
+*.db
+*.db-shm
+*.db-wal
+.session_secret
+env.py
+.env
+.env.local
+.DS_Store
