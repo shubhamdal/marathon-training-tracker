@@ -1332,7 +1332,17 @@ AUTH_COOKIE_TTL_SECONDS = 86400 * 30  # 30-day unlock cookie
 AUTH_FAIL_WINDOW_SEC = 900            # 15-minute brute-force lockout window
 AUTH_FAIL_MAX_ATTEMPTS = 5            # Max wrong passphrases per IP per window
 PUBLIC_STATIC_FILES = frozenset(
-    {"login.html", "login.css", "login.js", "manifest.json"}
+    {
+        "login.html",
+        "login.css",
+        "login.js",
+        "manifest.json",
+        "favicon.ico",
+        "favicon-32x32.png",
+        "apple-touch-icon.png",
+        "icon-192.png",
+        "icon-512.png",
+    }
 )
 _auth_fail_lock = threading.Lock()
 _auth_fail_store: dict[str, collections.deque] = collections.defaultdict(
@@ -3503,9 +3513,12 @@ class TrackerRequestHandler(BaseHTTPRequestHandler):
         signed_session, csrf_token, is_new_session = self._get_or_create_session()
 
         if route == "/favicon.ico":
-            self.send_response(204)
-            self._send_security_headers(is_api=False)
-            self.end_headers()
+            self._serve_static(
+                "/static/favicon.ico",
+                signed_session,
+                is_new_session,
+                authenticated=True,
+            )
             return
 
         if route == "/api/health":
