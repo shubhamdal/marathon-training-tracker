@@ -393,6 +393,12 @@ body.drawer-open {
   box-shadow: 0 0 8px var(--gold);
 }
 
+.sidebar-footer-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
 .theme-chip-btn {
   background: var(--bg-panel);
   color: var(--ink-primary);
@@ -406,6 +412,11 @@ body.drawer-open {
 
 .theme-chip-btn:hover {
   border-color: var(--volt);
+}
+
+.lock-chip-btn:hover {
+  border-color: var(--crimson);
+  color: var(--crimson);
 }
 
 /* Workspace Column */

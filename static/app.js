@@ -354,12 +354,20 @@
         method: "GET",
         credentials: "same-origin"
       });
+      if (getRes.status === 401) {
+        window.location.replace("/");
+        return;
+      }
       if (!getRes.ok) {
         setSyncIndicator("Offline", true);
         return;
       }
       const serverData = await getRes.json();
       if (serverData.csrfToken) csrfToken = serverData.csrfToken;
+      const btnLock = document.getElementById("btn-lock-app");
+      if (btnLock) {
+        btnLock.classList.toggle("hidden", !serverData.authRequired);
+      }
 
       const mergedLogs = Object.assign({}, serverData.logs || {});
       Object.keys(state.logs).forEach((id) => {
@@ -456,6 +464,10 @@
         },
         body: JSON.stringify(payload)
       });
+      if (res.status === 401) {
+        window.location.replace("/");
+        return false;
+      }
       if (res.status === 403) {
         await syncWithServer();
         if (csrfToken) {
@@ -1817,6 +1829,25 @@
       btnLight.addEventListener("click", () => {
         applyTheme("light");
         showToast("Alabaster Light theme");
+      });
+    }
+
+    const btnLock = document.getElementById("btn-lock-app");
+    if (btnLock) {
+      btnLock.addEventListener("click", async () => {
+        btnLock.disabled = true;
+        try {
+          await window.fetch("/api/auth/logout", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: {
+              "X-CSRF-Token": csrfToken || ""
+            }
+          });
+        } catch (_err) {
+          // Reload regardless so lock screen takes over
+        }
+        window.location.replace("/");
       });
     }
   }

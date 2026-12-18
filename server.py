@@ -1328,6 +1328,178 @@ def verify_oauth_state(
     return hmac.compare_digest(sig, expected)
 
 
+AUTH_COOKIE_TTL_SECONDS = 86400 * 30  # 30-day unlock cookie
+AUTH_FAIL_WINDOW_SEC = 900            # 15-minute brute-force lockout window
+AUTH_FAIL_MAX_ATTEMPTS = 5            # Max wrong passphrases per IP per window
+PUBLIC_STATIC_FILES = frozenset(
+    {"login.html", "login.css", "login.js", "manifest.json"}
+)
+_auth_fail_lock = threading.Lock()
+_auth_fail_store: dict[str, collections.deque] = collections.defaultdict(
+    collections.deque
+)
+
+
+def get_access_key() -> str:
+    """Return configured single-owner passphrase (empty = open/local dev mode)."""
+    return _get_env_or_local("APP_ACCESS_KEY") or _get_env_or_local("APP_PASSWORD")
+
+
+def is_auth_enabled() -> bool:
+    """Return True when single-owner passphrase protection is active."""
+    return bool(get_access_key())
+
+
+def _get_access_key_fingerprint() -> str:
+    """HMAC fingerprint of configured passphrase so rotating APP_ACCESS_KEY invalidates old cookies."""
+    key = get_access_key()
+    if not key:
+        return ""
+    return hmac.new(
+        _get_secret_key(),
+        f"auth_key_fp:{key}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()[:16]
+
+
+def verify_access_passphrase(candidate: str) -> bool:
+    """Constant-time passphrase verification supporting plaintext, sha256$<hex>, or scrypt$<salt>$<hex>."""
+    configured = get_access_key()
+    if not configured or not candidate:
+        return False
+    if configured.startswith("scrypt$"):
+        parts = configured.split("$")
+        if len(parts) != 3:
+            return False
+        try:
+            salt = bytes.fromhex(parts[1])
+            expected = bytes.fromhex(parts[2])
+            derived = hashlib.scrypt(
+                candidate.encode("utf-8"),
+                salt=salt,
+                n=16384,
+                r=8,
+                p=1,
+                dklen=len(expected),
+            )
+            return hmac.compare_digest(derived, expected)
+        except ValueError:
+            return False
+    if configured.startswith("sha256$"):
+        expected_hex = configured[len("sha256$") :].strip().lower()
+        actual_hex = hashlib.sha256(candidate.encode("utf-8")).hexdigest()
+        return hmac.compare_digest(actual_hex, expected_hex)
+    cand_digest = hashlib.sha256(candidate.encode("utf-8")).digest()
+    conf_digest = hashlib.sha256(configured.encode("utf-8")).digest()
+    return hmac.compare_digest(cand_digest, conf_digest)
+
+
+def create_auth_token() -> str:
+    """Create a 30-day HMAC-signed auth token bound to the current passphrase fingerprint."""
+    secret_key = _get_secret_key()
+    nonce = secrets.token_urlsafe(24)
+    issued_at = str(int(time.time()))
+    fp = _get_access_key_fingerprint()
+    payload = f"{nonce}.{issued_at}.{fp}"
+    sig = hmac.new(
+        secret_key, f"auth:{payload}".encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+    return f"{payload}.{sig}"
+
+
+def verify_auth_token(token: str) -> bool:
+    """Verify HMAC-signed auth cookie, expiration, and passphrase fingerprint."""
+    if not is_auth_enabled():
+        return True
+    if not token or token.count(".") != 3:
+        return False
+    nonce, issued_at_str, fp, sig = token.split(".")
+    if not nonce or not issued_at_str.isdigit() or not fp:
+        return False
+    issued_at = int(issued_at_str)
+    now = int(time.time())
+    if now - issued_at > AUTH_COOKIE_TTL_SECONDS or issued_at > now + 60:
+        return False
+    expected_fp = _get_access_key_fingerprint()
+    if not expected_fp or not hmac.compare_digest(fp, expected_fp):
+        return False
+    secret_key = _get_secret_key()
+    payload = f"{nonce}.{issued_at_str}.{fp}"
+    expected_sig = hmac.new(
+        secret_key, f"auth:{payload}".encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+    return hmac.compare_digest(sig, expected_sig)
+
+
+def _auth_fail_redis_key(client_ip: str, prefix: str) -> str:
+    ip_hash = hashlib.sha256(client_ip.encode("utf-8")).hexdigest()[:24]
+    return f"{prefix}auth_fail:{ip_hash}"
+
+
+def _check_login_locked(client_ip: str) -> tuple[bool, int]:
+    """Check whether client_ip is temporarily locked out due to failed passphrase attempts."""
+    now = time.monotonic()
+    with _auth_fail_lock:
+        q = _auth_fail_store[client_ip]
+        while q and now - q[0] > AUTH_FAIL_WINDOW_SEC:
+            q.popleft()
+        if len(q) >= AUTH_FAIL_MAX_ATTEMPTS:
+            retry = max(1, int(AUTH_FAIL_WINDOW_SEC - (now - q[0])))
+            return True, retry
+
+    upstash_url, upstash_token, prefix = get_upstash_config()
+    if upstash_url and upstash_token:
+        try:
+            key = _auth_fail_redis_key(client_ip, prefix)
+            res = _upstash_pipeline([["GET", key], ["TTL", key]])
+            if len(res) >= 2 and res[0] is not None and str(res[0]).isdigit():
+                count = int(res[0])
+                ttl = int(res[1]) if isinstance(res[1], int) and res[1] > 0 else AUTH_FAIL_WINDOW_SEC
+                if count >= AUTH_FAIL_MAX_ATTEMPTS:
+                    return True, ttl
+        except (urllib.error.URLError, OSError, ValueError, RuntimeError):
+            logger.warning("Could not check login lockout in Upstash Redis")
+    return False, 0
+
+
+def _record_login_failure(client_ip: str) -> int:
+    """Record a failed passphrase attempt locally and in Upstash Redis, returning failure count."""
+    now = time.monotonic()
+    with _auth_fail_lock:
+        q = _auth_fail_store[client_ip]
+        while q and now - q[0] > AUTH_FAIL_WINDOW_SEC:
+            q.popleft()
+        q.append(now)
+        local_count = len(q)
+
+    remote_count = local_count
+    upstash_url, upstash_token, prefix = get_upstash_config()
+    if upstash_url and upstash_token:
+        try:
+            key = _auth_fail_redis_key(client_ip, prefix)
+            res = _upstash_pipeline(
+                [["INCR", key], ["EXPIRE", key, AUTH_FAIL_WINDOW_SEC]]
+            )
+            if res and isinstance(res[0], int):
+                remote_count = res[0]
+        except (urllib.error.URLError, OSError, ValueError, RuntimeError):
+            logger.warning("Could not record login failure in Upstash Redis")
+    return max(local_count, remote_count)
+
+
+def _clear_login_failures(client_ip: str) -> None:
+    """Reset failed passphrase counter after a successful unlock."""
+    with _auth_fail_lock:
+        _auth_fail_store.pop(client_ip, None)
+    upstash_url, upstash_token, prefix = get_upstash_config()
+    if upstash_url and upstash_token:
+        try:
+            key = _auth_fail_redis_key(client_ip, prefix)
+            _upstash_command(["DEL", key])
+        except (urllib.error.URLError, OSError, ValueError, RuntimeError):
+            pass
+
+
 def _google_https_json(
     url: str,
     *,
@@ -1685,20 +1857,81 @@ class TrackerRequestHandler(BaseHTTPRequestHandler):
             attrs.append("Secure")
         self.send_header("Set-Cookie", "; ".join(attrs))
 
+    def _get_auth_cookie_name(self) -> str:
+        return "__Host-mt_auth" if self._is_https() else "mt_auth"
+
+    def _is_authenticated(self) -> bool:
+        if not is_auth_enabled():
+            return True
+        cookie_header = self.headers.get("Cookie", "")
+        if not cookie_header:
+            return False
+        c = cookies.SimpleCookie()
+        try:
+            c.load(cookie_header)
+            for name in ("__Host-mt_auth", "mt_auth"):
+                if name in c and verify_auth_token(c[name].value):
+                    return True
+        except cookies.CookieError:
+            pass
+        return False
+
+    def _set_auth_cookie(self, auth_token: str) -> None:
+        cookie_name = self._get_auth_cookie_name()
+        attrs = [
+            f"{cookie_name}={auth_token}",
+            "Path=/",
+            "HttpOnly",
+            "SameSite=Lax",
+            f"Max-Age={AUTH_COOKIE_TTL_SECONDS}",
+        ]
+        if self._is_https():
+            attrs.append("Secure")
+        self.send_header("Set-Cookie", "; ".join(attrs))
+
+    def _clear_auth_cookie(self) -> None:
+        for name, require_secure in (
+            ("__Host-mt_auth", True),
+            ("mt_auth", False),
+        ):
+            if require_secure and not self._is_https():
+                continue
+            attrs = [
+                f"{name}=",
+                "Path=/",
+                "HttpOnly",
+                "SameSite=Lax",
+                "Max-Age=0",
+                "Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+            ]
+            if require_secure or self._is_https():
+                attrs.append("Secure")
+            self.send_header("Set-Cookie", "; ".join(attrs))
+
     def _send_json(
         self,
         status_code: int,
         payload: dict,
         signed_session: str | None = None,
         is_new_session: bool = False,
+        set_auth_token: str | None = None,
+        clear_auth_cookie: bool = False,
+        extra_headers: dict[str, str] | None = None,
     ) -> None:
         body = json.dumps(payload).encode("utf-8")
         self.send_response(status_code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self._send_security_headers(is_api=True)
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
         if is_new_session and signed_session:
             self._set_session_cookie(signed_session)
+        if set_auth_token:
+            self._set_auth_cookie(set_auth_token)
+        elif clear_auth_cookie:
+            self._clear_auth_cookie()
         self.end_headers()
         self.wfile.write(body)
 
@@ -3173,6 +3406,91 @@ class TrackerRequestHandler(BaseHTTPRequestHandler):
             },
         )
 
+    def _handle_auth_login(
+        self,
+        data: dict,
+        client_ip: str,
+        signed_session: str,
+        is_new_session: bool,
+    ) -> None:
+        if not is_auth_enabled():
+            self._send_json(
+                200,
+                {"ok": True, "authRequired": False},
+                signed_session=signed_session,
+                is_new_session=is_new_session,
+            )
+            return
+
+        locked, retry_after = _check_login_locked(client_ip)
+        if locked:
+            self._send_json(
+                429,
+                {
+                    "error": f"Too many incorrect attempts. Try again in {max(1, (retry_after + 59) // 60)} minute(s).",
+                    "retryAfterSec": retry_after,
+                },
+                signed_session=signed_session,
+                is_new_session=is_new_session,
+                extra_headers={"Retry-After": str(retry_after)},
+            )
+            return
+
+        candidate = data.get("password")
+        if not isinstance(candidate, str) or not (1 <= len(candidate) <= 256):
+            self._send_json(
+                400,
+                {"error": "Passphrase is required."},
+                signed_session=signed_session,
+                is_new_session=is_new_session,
+            )
+            return
+
+        if not verify_access_passphrase(candidate):
+            fail_count = _record_login_failure(client_ip)
+            time.sleep(0.15)
+            remaining = max(0, AUTH_FAIL_MAX_ATTEMPTS - fail_count)
+            status = 429 if remaining == 0 else 401
+            msg = (
+                f"Too many incorrect attempts. Locked for {AUTH_FAIL_WINDOW_SEC // 60} minutes."
+                if remaining == 0
+                else f"Incorrect passphrase ({remaining} attempt{'s' if remaining != 1 else ''} left)."
+            )
+            extra = {"Retry-After": str(AUTH_FAIL_WINDOW_SEC)} if remaining == 0 else None
+            self._send_json(
+                status,
+                {
+                    "error": msg,
+                    "remainingAttempts": remaining,
+                    "retryAfterSec": AUTH_FAIL_WINDOW_SEC if remaining == 0 else 0,
+                },
+                signed_session=signed_session,
+                is_new_session=is_new_session,
+                extra_headers=extra,
+            )
+            return
+
+        _clear_login_failures(client_ip)
+        auth_token = create_auth_token()
+        self._send_json(
+            200,
+            {"ok": True, "authenticated": True},
+            signed_session=signed_session,
+            is_new_session=is_new_session,
+            set_auth_token=auth_token,
+        )
+
+    def _handle_auth_logout(
+        self, signed_session: str, is_new_session: bool
+    ) -> None:
+        self._send_json(
+            200,
+            {"ok": True, "authenticated": False},
+            signed_session=signed_session,
+            is_new_session=is_new_session,
+            clear_auth_cookie=True,
+        )
+
     def do_GET(self) -> None:
         client_ip = self._get_client_ip()
         if not check_rate_limit(client_ip):
@@ -3197,7 +3515,32 @@ class TrackerRequestHandler(BaseHTTPRequestHandler):
                 {
                     "status": "ok",
                     "storage": "upstash-redis" if (upstash_url and upstash_token) else "local-sqlite",
+                    "authProtected": is_auth_enabled(),
                 },
+                signed_session=signed_session,
+                is_new_session=is_new_session,
+            )
+            return
+
+        authenticated = self._is_authenticated()
+
+        if route == "/api/auth/status":
+            self._send_json(
+                200,
+                {
+                    "authRequired": is_auth_enabled(),
+                    "authenticated": authenticated,
+                    "csrfToken": csrf_token,
+                },
+                signed_session=signed_session,
+                is_new_session=is_new_session,
+            )
+            return
+
+        if route.startswith("/api/") and not authenticated:
+            self._send_json(
+                401,
+                {"error": "Authentication required", "authRequired": True},
                 signed_session=signed_session,
                 is_new_session=is_new_session,
             )
@@ -3208,6 +3551,7 @@ class TrackerRequestHandler(BaseHTTPRequestHandler):
                 ensure_db_ready(sync_remote=True)
                 state = self._fetch_db_state()
                 state["csrfToken"] = csrf_token
+                state["authRequired"] = is_auth_enabled()
                 self._send_json(
                     200,
                     state,
@@ -3269,8 +3613,8 @@ class TrackerRequestHandler(BaseHTTPRequestHandler):
             self._handle_google_health_callback(parsed.query, signed_session)
             return
 
-        # Serve static files safely
-        self._serve_static(route, signed_session, is_new_session)
+        # Serve static files safely (or lock screen when auth is enabled and user is locked out)
+        self._serve_static(route, signed_session, is_new_session, authenticated=authenticated)
 
     def do_POST(self) -> None:
         client_ip = self._get_client_ip()
@@ -3291,6 +3635,10 @@ class TrackerRequestHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         route = parsed.path
 
+        if route == "/api/auth/logout":
+            self._handle_auth_logout(signed_session, is_new_session)
+            return
+
         content_length_str = self.headers.get("Content-Length", "0")
         if not content_length_str.isdigit():
             self._send_json(400, {"error": "Invalid Content-Length header"})
@@ -3309,6 +3657,19 @@ class TrackerRequestHandler(BaseHTTPRequestHandler):
                 return
         except (ValueError, UnicodeDecodeError):
             self._send_json(400, {"error": "Malformed JSON payload"})
+            return
+
+        if route == "/api/auth/login":
+            self._handle_auth_login(data, client_ip, signed_session, is_new_session)
+            return
+
+        if not self._is_authenticated():
+            self._send_json(
+                401,
+                {"error": "Authentication required", "authRequired": True},
+                signed_session=signed_session,
+                is_new_session=is_new_session,
+            )
             return
 
         try:
@@ -3356,11 +3717,16 @@ class TrackerRequestHandler(BaseHTTPRequestHandler):
         self._send_json(405, {"error": "Method not allowed"})
 
     def _serve_static(
-        self, route: str, signed_session: str, is_new_session: bool
+        self,
+        route: str,
+        signed_session: str,
+        is_new_session: bool,
+        *,
+        authenticated: bool = True,
     ) -> None:
-        """Serve static files with strict path traversal protection."""
+        """Serve static files with strict path traversal protection and optional auth gating."""
         if route in ("/", "/index.html"):
-            rel_path = "index.html"
+            rel_path = "index.html" if authenticated else "login.html"
         elif route.startswith("/static/"):
             rel_path = route[len("/static/") :]
         else:
@@ -3371,7 +3737,18 @@ class TrackerRequestHandler(BaseHTTPRequestHandler):
             p for p in rel_path.split("/") if p and p not in (".", "..")
         ]
         if not safe_parts:
-            safe_parts = ["index.html"]
+            safe_parts = ["index.html" if authenticated else "login.html"]
+
+        normalized_rel = "/".join(safe_parts)
+        if not authenticated and normalized_rel not in PUBLIC_STATIC_FILES:
+            self._send_json(
+                401,
+                {"error": "Authentication required", "authRequired": True},
+                signed_session=signed_session,
+                is_new_session=is_new_session,
+            )
+            return
+
         candidate_path = os.path.realpath(os.path.join(STATIC_DIR, *safe_parts))
         if not candidate_path.startswith(STATIC_DIR + os.sep):
             self._send_json(403, {"error": "Access denied"})
@@ -3400,7 +3777,7 @@ class TrackerRequestHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(content)))
-        self._send_security_headers(is_api=False)
+        self._send_security_headers(is_api=(normalized_rel == "login.html"))
         if is_new_session:
             self._set_session_cookie(signed_session)
         self.end_headers()

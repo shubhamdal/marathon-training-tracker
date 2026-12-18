@@ -8,7 +8,7 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <title>Target Half Marathon — 7-Week Training Studio</title>
   <link rel="manifest" href="/static/manifest.json">
-  <link rel="stylesheet" href="/static/styles.css?v=20261211a">
+  <link rel="stylesheet" href="/static/styles.css?v=20261218a">
 </head>
 <body>
   <div class="track-atmosphere" aria-hidden="true"></div>
@@ -145,9 +145,14 @@
           <span class="sync-dot" id="sync-dot" aria-hidden="true"></span>
           <span class="sync-text" id="sync-status">Ready</span>
         </div>
-        <button type="button" id="btn-theme-toggle" class="theme-chip-btn" aria-label="Toggle Light or Dark Theme">
-          ☀ Light
-        </button>
+        <div class="sidebar-footer-actions">
+          <button type="button" id="btn-theme-toggle" class="theme-chip-btn" aria-label="Toggle Light or Dark Theme">
+            ☀ Light
+          </button>
+          <button type="button" id="btn-lock-app" class="theme-chip-btn lock-chip-btn hidden" aria-label="Lock Studio" title="Lock Studio">
+            🔒 Lock
+          </button>
+        </div>
       </div>
     </aside>
 
@@ -892,6 +897,6 @@
   <div id="toast-banner" class="toast-banner" role="status" aria-live="polite"></div>
 
   <script src="/static/program_data.js?v=20261211a"></script>
-  <script src="/static/app.js?v=20261211a"></script>
+  <script src="/static/app.js?v=20261218a"></script>
 </body>
 </html>

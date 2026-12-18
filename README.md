@@ -94,12 +94,13 @@ In **Vercel Project Settings → Environment Variables**, add:
 | :--- | :--- | :--- |
 | `UPSTASH_REDIS_REST_URL` | **Yes** (auto-set by Storage) | Persistent state & OAuth token sync across cold starts |
 | `UPSTASH_REDIS_REST_TOKEN` | **Yes** (auto-set by Storage) | Bearer token for Upstash Redis REST API |
+| `APP_ACCESS_KEY` | **Recommended** | Single-owner lock screen passphrase (locks all UI & API routes; 30-day `HttpOnly` unlock cookie + brute-force lockout). Leave unset for open local dev. |
 | `SESSION_SECRET_KEY` | Recommended | Fixed 64-char hex HMAC key (`python3 -c "import secrets; print(secrets.token_hex(32))"`). If omitted, one is auto-created and shared via Upstash Redis. |
 | `STRAVA_CLIENT_ID` | Optional | Strava OAuth Client ID |
 | `STRAVA_CLIENT_SECRET` | Optional | Strava OAuth Client Secret |
 | `GOOGLE_HEALTH_CLIENT_ID` | Optional | Google Health / Fitbit OAuth Client ID |
 | `GOOGLE_HEALTH_CLIENT_SECRET` | Optional | Google Health / Fitbit OAuth Client Secret |
-| `APP_BASE_URL` | Optional | Only needed if you attach a custom domain (e.g. `https://training.example.com`). `*.vercel.app` hosts are auto-detected. |
+| `APP_BASE_URL` | Optional | Set when using a custom domain (e.g. `https://bhaagshubu.xyz`). `*.vercel.app` hosts are auto-detected. |
 
 Redeploy after adding storage/environment variables, then open `https://<your-project>.vercel.app/api/health` and confirm:
 
